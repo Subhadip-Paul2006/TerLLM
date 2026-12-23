@@ -82,3 +82,13 @@ def test_shown_redacts_and_escapes_everything_that_is_not_printable_but_tabs(mon
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
     text = f"a\x1b[2K\r\n‮\x00\tb {KEY} é"
     assert keys.shown(text) == "a\\x1b[2K\\r\\n\\u202e\\x00\tb [REDACTED] é"
+
+
+def test_stream_display_redacts_split_key_and_header(monkeypatch):
+    from terllm.keys import StreamDisplay
+
+    monkeypatch.setenv("GEMINI_API_KEY", "known-secret")
+    stream = StreamDisplay()
+    pieces = [stream.feed(chunk) for chunk in ["Hello known-", "secret; Authorization: Bea", "rer hidden", "-value."]]
+    pieces.append(stream.finish())
+    assert "".join(pieces) == "Hello [REDACTED]; Authorization: Bearer [REDACTED]"

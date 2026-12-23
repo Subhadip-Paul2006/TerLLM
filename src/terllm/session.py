@@ -21,7 +21,7 @@ terminal. Only `y` or `yes` approves; anything else, Enter, Ctrl-C or Ctrl-D ref
 so and the turn goes on: Ctrl-C while the agent works cancels it. A cancelled turn is rolled back like any other, but
 the changes already made to files stay.
 
-Answers and command output are printed when they are finished; notices are printed dimmed as they come, on lines of
+Answers stream as they are written; command output is printed when finished. Notices are printed dimmed, on lines of
 their own, redacted and escaped as the changes are (`keys.shown`); errors are printed so too, line by line. Each
 answer is followed by a dimmed line naming the model that gave it, and the bottom toolbar shows the model in use: the
 pinned one, or `auto` and the model that answered last. Both come from `FreeTierFailover`, which reports the model of
@@ -47,7 +47,7 @@ from prompt_toolkit.output import Output
 from terllm import report
 from terllm.agent import CallLimitReached, answer
 from terllm.config import ModelId
-from terllm.keys import KeysError, shown
+from terllm.keys import KeysError, StreamDisplay, shown
 from terllm.middleware import NoModelAvailable
 from terllm.state import ModelStatus
 
@@ -97,6 +97,8 @@ class Session:
         self._refused: dict[str, str] = {}
         self._agent: CompiledStateGraph | None = None
         self._config = self._new_thread()
+        self._line_open = False
+        self._display = StreamDisplay()
         self._ids = WordCompleter(lambda: [AUTO, *map(str, self._priority)], sentence=True)
         self._completer = _Completer(self._ids)
 
@@ -185,8 +187,9 @@ class Session:
         return ModelId.parse(text)
 
     def _turn(self, text: str, prompt: PromptSession) -> None:
+        self._display = StreamDisplay()
         try:
-            reply = self._answer(text, prompt)
+            self._answer(text, prompt)
         except KeyboardInterrupt:
             self._notice("Cancelled.")
         except KeysError as error:
@@ -198,11 +201,10 @@ class Session:
             if self._pinned:
                 self._notice(f"{self._pinned} is pinned, so nothing switches: /model auto goes back to failover.")
         else:
-            for line in reply.split("\n"):
-                self._print(shown(line))
+            self._finish_line()
             self._notice(f"— {self._answered_by}")
 
-    def _answer(self, text: str, prompt: PromptSession) -> str:
+    def _answer(self, text: str, prompt: PromptSession) -> None:
         if self._agent is None:
             self._agent = self._build(
                 self.models,
@@ -213,7 +215,7 @@ class Session:
                 can_change=True,
             )
         try:
-            reply = answer(self._agent, text, self._config, partial(self._approve, prompt))
+            answer(self._agent, text, self._config, partial(self._approve, prompt), self._chunk)
         except BaseException:
             # Before the first answer there is no checkpoint to go back to: the thread holds only this failed turn.
             if "checkpoint_id" not in self._config.get("configurable", {}):
@@ -221,7 +223,6 @@ class Session:
             raise
         thread: RunnableConfig = {"configurable": {"thread_id": self._config.get("configurable", {})["thread_id"]}}
         self._config = self._agent.get_state(thread).config
-        return reply
 
     def _approve(self, prompt: PromptSession, actions: list[ActionRequest]) -> list[bool]:
         """Show each change and ask for it in turn; only `y` or `yes` approves."""
@@ -281,7 +282,22 @@ class Session:
     def _new_thread(self) -> RunnableConfig:
         return {"configurable": {"thread_id": uuid4().hex}}
 
+    def _chunk(self, text: str) -> None:
+        self._write_chunk(self._display.feed(text))
+
+    def _write_chunk(self, safe: str) -> None:
+        if safe:
+            print_formatted_text(safe, end="", output=self._output)
+            self._line_open = not safe.endswith("\n")
+
+    def _finish_line(self) -> None:
+        self._write_chunk(self._display.finish())
+        if self._line_open:
+            print_formatted_text("", output=self._output)
+            self._line_open = False
+
     def _print(self, text: str) -> None:
+        self._finish_line()
         print_formatted_text(text, output=self._output)
 
     def _error(self, text: str) -> None:
@@ -290,6 +306,7 @@ class Session:
             self._print(shown(line))
 
     def _notice(self, line: str) -> None:
+        self._finish_line()
         print_formatted_text(FormattedText([("ansibrightblack", shown(line))]), output=self._output)
 
 

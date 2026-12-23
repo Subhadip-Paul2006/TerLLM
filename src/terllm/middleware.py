@@ -19,7 +19,8 @@ order that can take the request:
 - A model whose provider refused the key or the account, or has no key, is skipped for the rest of this run: its
   other models share that key. It gets no cooldown.
 
-On a failure the call is classified by `limits.classify_failure` and the next model is tried. A failure with a
+On a failure the call is classified by `limits.classify_failure` and the next model is tried, unless answer text
+has already been streamed. In that case the failure is recorded and the turn stops without switching. A failure with a
 cooldown time (rate limited, model gone, transient) is recorded in the state; nothing is predicted, a model only
 cools down after it failed. A request at fault skips that model for this request only.
 
@@ -45,7 +46,7 @@ builds its agent again. It keeps the notices already sent and the model used las
 a session does not repeat that a model is cooling down, and says when it switches back. The providers that refused
 their key are kept in `refused`, which a session passes to each agent it builds, so a refused key is not tried again
 until TerLLM starts again. It opens no HTTP client and no file itself; it gets the models, the state, the catalogue
-and the clock. Only the sync `wrap_model_call` exists, because the CLI calls `invoke` (no streaming in v1).
+and the clock. Only the sync `wrap_model_call` exists, because the CLI uses synchronous graph invocation and streaming.
 """
 
 from collections.abc import Callable, Sequence
@@ -74,6 +75,7 @@ from terllm.config import ModelId
 from terllm.keys import KeysError, redact
 from terllm.limits import TIMEOUT, Failure, FailureKind, classify_failure
 from terllm.state import State
+from terllm.streaming import active_stream
 
 WRITE_TODOS = "write_todos"
 TODO_MARKERS = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
@@ -206,6 +208,8 @@ class FreeTierFailover(AgentMiddleware):
                 failure = classify_failure(200, headers, body, model.provider, self._clock())
                 assert failure  # a body with an error is always a failure
             skipped[model] = self._fail(model, failure)
+            if not summary and (stream := active_stream.get()) is not None and stream.started:
+                raise NoModelAvailable(redact(f"{model}: {skipped[model]}. Answer stopped.")) from None
         raise NoModelAvailable(redact(self._nothing_left(skipped)))
 
     def _next(

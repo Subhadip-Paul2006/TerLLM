@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import time
@@ -10,6 +11,8 @@ import pytest
 from keyring.backend import KeyringBackend
 from keyring.errors import PasswordDeleteError
 from langchain_core.language_models import GenericFakeChatModel
+from langchain_core.messages import AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 from pydantic import Field
 
 os.environ["TZ"] = "UTC"
@@ -46,6 +49,18 @@ class FakeChatModel(GenericFakeChatModel):
             raise reply
         self.messages = chain([reply], self.messages)
         return super()._generate(messages, stop, run_manager, **kwargs)
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = self._generate(messages, stop, run_manager, **kwargs).generations[0].message
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                **reply.model_dump(exclude={"type", "tool_calls", "invalid_tool_calls"}),
+                tool_call_chunks=[
+                    {"name": call["name"], "args": json.dumps(call["args"]), "id": call["id"], "index": i}
+                    for i, call in enumerate(reply.tool_calls)
+                ],
+            )
+        )
 
     def bind_tools(self, tools, **kwargs):
         return self

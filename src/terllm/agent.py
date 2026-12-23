@@ -46,6 +46,7 @@ its models change), with a checkpointer that keeps the conversation.
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Any, cast
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
@@ -61,6 +62,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables.config import merge_configs
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
@@ -70,6 +72,7 @@ from terllm.config import ModelId
 from terllm.keys import KeysError
 from terllm.middleware import FreeTierFailover, PlanLines, SessionSummarization, SystemAsString, ToolCallLines
 from terllm.state import State
+from terllm.streaming import AnswerStream, active_stream
 from terllm.tools import change_tools, folder_tools
 
 MODEL_CALL_LIMIT = 15
@@ -204,15 +207,36 @@ def answer(
     prompt: str,
     config: RunnableConfig | None = None,
     approve: Callable[[list[ActionRequest]], list[bool]] | None = None,
+    on_chunk: Callable[[str], None] | None = None,
 ) -> str:
     """Run `agent` on one prompt and return the text of its answer.
 
     An agent built with `can_change` stops before every change: `approve` gets the calls of that model turn, in order,
     and returns a yes or no for each, and the run goes on until it answers. Raises `NoModelAvailable` when no model can
-    answer and `CallLimitReached` when the agent stops at a call limit.
+    answer and `CallLimitReached` when the agent stops at a call limit. With `on_chunk`, stream text from the
+    model node as it arrives; otherwise keep the normal non-streaming invocation.
     """
+
+    stream = AnswerStream(on_chunk) if on_chunk else None
+
+    def run_turn(input: dict | Command, run_config: RunnableConfig | None) -> dict[str, Any]:
+        if stream is None:
+            return cast(dict[str, Any], agent.invoke(input, run_config))
+        config_with_stream: RunnableConfig = {**(run_config or {})}
+        # Preserve any caller callbacks while adding the synchronous handler.
+        config_with_stream = merge_configs(config_with_stream, {"callbacks": [stream]})
+        result: dict[str, Any] = {}
+        marker = active_stream.set(stream)
+        try:
+            for mode, event in agent.stream(input, config_with_stream, stream_mode=["messages", "values"]):
+                if mode == "values":
+                    result = cast(dict[str, Any], event)
+        finally:
+            active_stream.reset(marker)
+        return result
+
     try:
-        result = agent.invoke({"messages": [HumanMessage(prompt)]}, config)
+        result = run_turn({"messages": [HumanMessage(prompt)]}, config)
         while "__interrupt__" in result:
             assert approve and config  # only an agent with a checkpointer stops, and its caller gave both
             [stop] = result["__interrupt__"]
@@ -222,7 +246,7 @@ def answer(
                 **config,
                 "configurable": {"thread_id": config.get("configurable", {})["thread_id"]},
             }
-            result = agent.invoke(Command(resume={"decisions": decisions}), thread)
+            result = run_turn(Command(resume={"decisions": decisions}), thread)
         messages = result["messages"]
     except ModelCallLimitExceededError as error:
         raise CallLimitReached(

@@ -917,3 +917,24 @@ def test_empty_or_nonshrinking_summary_does_not_replace_history(tmp_path, summar
     assert middleware.before_model({"messages": history}, Runtime()) is None
     assert len(model.calls) == 1
     assert not notices
+
+
+def test_answer_grows_before_model_finishes_and_preserves_whitespace(tmp_path, monkeypatch):
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    chat = Chat(tmp_path, {GEMINI: []})
+    original = FakeChatModel._stream
+
+    def streaming(self, messages, stop=None, run_manager=None, **kwargs):
+        if self is not chat.models[GEMINI]:
+            yield from original(self, messages, stop, run_manager, **kwargs)
+            return
+        yield ChatGenerationChunk(message=AIMessageChunk(content="First "))
+        assert chat.out.getvalue() == "First "
+        yield ChatGenerationChunk(message=AIMessageChunk(content="second\n\tline"))
+        assert "second" in chat.out.getvalue()
+
+    monkeypatch.setattr(FakeChatModel, "_stream", streaming)
+    chat.type(f"Hi\r{CTRL_D}")
+    assert chat.printed == ["First second", "\tline", BY_GEMINI]

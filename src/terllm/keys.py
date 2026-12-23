@@ -68,21 +68,29 @@ def redact(text: str) -> str:
 
     Use it on every error or log message that can hold a request or a response.
     """
-    for key in sorted(_known_keys(), key=len, reverse=True):
+    return _redact(text, _known_keys())
+
+
+def _redact(text: str, keys: set[str]) -> str:
+    for key in sorted(keys, key=len, reverse=True):
         text = text.replace(key, REDACTED)
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(rf"\g<1>{REDACTED}", text)
     return text
 
 
-def shown(text: str) -> str:
+def shown(text: str, *, known_keys: set[str] | None = None) -> str:
     """`text` redacted, with every character that is not printable escaped (`\\x1b`, `\\r`, `\\n`, a bidi override),
     so it cannot move the cursor, change colours or fake a line on the terminal; tabs stay.
 
     Everything TerLLM shows on a terminal but an answer goes through it: the changes to approve and every notice. It
     escapes newlines too, so TerLLM's own line breaks are never in `text`: lines are shown one at a time.
     """
-    return "".join(c if c.isprintable() or c == "\t" else repr(c)[1:-1] for c in redact(text))
+    return _escape(redact(text) if known_keys is None else _redact(text, known_keys))
+
+
+def _escape(text: str) -> str:
+    return "".join(c if c.isprintable() or c == "\t" else repr(c)[1:-1] for c in text)
 
 
 def _known_keys() -> set[str]:
@@ -92,3 +100,42 @@ def _known_keys() -> set[str]:
             found.add(keyring.get_password(SERVICE, provider))
         found.add(os.environ.get(env_var))
     return {key for key in found if key}
+
+
+class StreamDisplay:
+    """Redact a stream before printing it, including keys split across chunks.
+
+    Retain the current text so a credential header split across chunks is
+    recognized, and delay any suffix which might be the start of a known key.
+    """
+
+    def __init__(self) -> None:
+        self._text = ""
+        self._printed = 0
+        self._keys = _known_keys()
+
+    def feed(self, text: str) -> str:
+        lines = text.split("\n")
+        self._text += lines[0]
+        complete = []
+        for line in lines[1:]:
+            complete.append(self.finish() + "\n")
+            self._text = line
+        hold = max(
+            (length for key in self._keys for length in range(1, len(key)) if self._text.endswith(key[:length])),
+            default=0,
+        )
+        complete.append(self._render(self._text[:-hold] if hold else self._text))
+        return "".join(complete)
+
+    def finish(self) -> str:
+        result = self._render(self._text)
+        self._text = ""
+        self._printed = 0
+        return result
+
+    def _render(self, text: str) -> str:
+        safe = shown(text, known_keys=self._keys)
+        result = safe[self._printed :]
+        self._printed = len(safe)
+        return result
