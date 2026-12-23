@@ -81,6 +81,10 @@ WRITE_TODOS = "write_todos"
 TODO_MARKERS = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
 
 
+class StreamInterrupted(Exception):
+    """A model failed after it had already shown part of the answer."""
+
+
 class NoModelAvailable(Exception):
     """No model in the list can take the request; the message says when one will, or what to fix."""
 
@@ -209,7 +213,7 @@ class FreeTierFailover(AgentMiddleware):
                 assert failure  # a body with an error is always a failure
             skipped[model] = self._fail(model, failure)
             if not summary and (stream := active_stream.get()) is not None and stream.started:
-                raise NoModelAvailable(redact(f"{model}: {skipped[model]}. Answer stopped.")) from None
+                raise StreamInterrupted(redact(f"{model}: {skipped[model]}. Answer stopped.")) from None
         raise NoModelAvailable(redact(self._nothing_left(skipped)))
 
     def _next(

@@ -48,7 +48,7 @@ from terllm import report
 from terllm.agent import CallLimitReached, answer
 from terllm.config import ModelId
 from terllm.keys import KeysError, StreamDisplay, shown
-from terllm.middleware import NoModelAvailable
+from terllm.middleware import NoModelAvailable, StreamInterrupted
 from terllm.state import ModelStatus
 
 PROMPT = "> "
@@ -194,7 +194,7 @@ class Session:
             self._notice("Cancelled.")
         except KeysError as error:
             self._error(str(error))
-        except CallLimitReached as error:
+        except (CallLimitReached, StreamInterrupted) as error:
             self._notice(str(error))
         except NoModelAvailable as error:
             self._error(str(error))

@@ -938,3 +938,27 @@ def test_answer_grows_before_model_finishes_and_preserves_whitespace(tmp_path, m
     monkeypatch.setattr(FakeChatModel, "_stream", streaming)
     chat.type(f"Hi\r{CTRL_D}")
     assert chat.printed == ["First second", "\tline", BY_GEMINI]
+
+
+def test_failure_after_streamed_text_does_not_retry_until_next_question(tmp_path, monkeypatch):
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    chat = Chat(tmp_path, {GEMINI: [], OPENROUTER: ["Next reply."]}, models=(GEMINI, OPENROUTER))
+    original = FakeChatModel._stream
+
+    def streaming(self, messages, stop=None, run_manager=None, **kwargs):
+        if self is chat.models[GEMINI]:
+            yield ChatGenerationChunk(message=AIMessageChunk(content="Partial answer"))
+            assert chat.out.getvalue() == "Partial answer"
+            raise rate_limited()
+        yield from original(self, messages, stop, run_manager, **kwargs)
+
+    monkeypatch.setattr(FakeChatModel, "_stream", streaming)
+    chat.type(f"First\r{CTRL_D}")
+    assert chat.printed == ["Partial answer", f"{GEMINI}: rate limited until 09:02:00 UTC. Answer stopped."]
+    assert not chat.models[OPENROUTER].calls
+    assert chat.state.cooldown(GEMINI, NOW) is not None
+    chat.type(f"Next\r{CTRL_D}")
+    assert chat.printed[-2:] == ["Next reply.", BY_OPENROUTER]
+    assert conversation(chat.models[OPENROUTER].calls[0]) == [("HumanMessage", "Next")]
